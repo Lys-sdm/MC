@@ -79,6 +79,10 @@ enum TileID {
     T_TABLE_TOP, T_TABLE_SIDE, T_IRON_ORE, T_FARMLAND, NUM_TILES
 };
 
+// 图集尾部的 4 格留给方块破坏裂纹（物品图标最大占用到 59 格）
+const int T_CRACK0 = 60;
+inline int crackTile(int stage){ return T_CRACK0 + stage; }
+
 enum BlockID {
     B_AIR=0, B_GRASS=1, B_DIRT=2, B_STONE=3, B_LOG=4,
     B_LEAVES=5, B_SAND=6, B_PLANK=7, B_TABLE=8,
@@ -104,6 +108,11 @@ const BlockDef BLOCKS[NUM_BLOCKS] = {
 const int ATLAS_TILES = 8, TILE_PX = 16, ATLAS_PX = ATLAS_TILES*TILE_PX;
 std::vector<uint8_t> g_atlas(ATLAS_PX*ATLAS_PX*4, 255);
 
+// 前 NUM_TILES 个给方块，后面 46 个给物品（物品 ID 1..46）
+inline int itemTile(int id){ return NUM_TILES + id - 1; }
+void buildItemTiles();
+void buildCrackTiles();
+
 inline uint32_t hash2i(int x,int y){
     uint32_t h=(uint32_t)x*374761343u + (uint32_t)y*668265263u;
     h ^= h>>13; h *= 1274126177u; h ^= h>>16;
@@ -112,11 +121,13 @@ inline uint32_t hash2i(int x,int y){
 inline uint32_t hash3i(int x,int y,int z){ return hash2i(hash2i(x,y)^(uint32_t)z*2246822519u, z); }
 inline int noise(int x,int y,int s){ return (int)(hash3i(x,y,s)&15)-8; }
 
-inline void atlasPixel(int tile,int x,int y,int r,int g,int b){
+inline void atlasPixelA(int tile,int x,int y,int r,int g,int b,int a){
+    if(x<0||x>=TILE_PX||y<0||y>=TILE_PX) return;
     int ox=(tile%ATLAS_TILES)*TILE_PX, oy=(tile/ATLAS_TILES)*TILE_PX;
     uint8_t* p=&g_atlas[((oy+y)*ATLAS_PX + ox+x)*4];
-    p[0]=(uint8_t)cl255(r); p[1]=(uint8_t)cl255(g); p[2]=(uint8_t)cl255(b); p[3]=255;
+    p[0]=(uint8_t)cl255(r); p[1]=(uint8_t)cl255(g); p[2]=(uint8_t)cl255(b); p[3]=(uint8_t)a;
 }
+inline void atlasPixel(int tile,int x,int y,int r,int g,int b){ atlasPixelA(tile,x,y,r,g,b,255); }
 
 void buildAtlasData(){
     for(int t=0;t<NUM_TILES;t++)
@@ -177,6 +188,8 @@ void buildAtlasData(){
 GLuint g_texAtlas=0;
 void uploadAtlas(){
     buildAtlasData();
+    buildItemTiles();
+    buildCrackTiles();
     glGenTextures(1,&g_texAtlas);
     glBindTexture(GL_TEXTURE_2D,g_texAtlas);
     glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,ATLAS_PX,ATLAS_PX,0,GL_RGBA,GL_UNSIGNED_BYTE,g_atlas.data());
@@ -397,13 +410,232 @@ inline int armorSlot(int id){
     return -1;
 }
 
-struct Recipe { int result, count; std::vector<std::pair<int,int>> need; };
+// 每个物品都有可读名称（这里统一取用，空名称兜底）
+inline const char* itemName(int id){
+    if(id>0&&id<NUM_ITEMS&&ITEMS[id].name&&ITEMS[id].name[0]) return ITEMS[id].name;
+    return "Unknown Item";
+}
+
+// 持续挖掘状态
+struct BreakState {
+    bool active=false;
+    int x=0,y=0,z=0;
+    uint8_t block=0;
+    float progress=0;
+};
+BreakState breaking;
+inline void resetBreaking(){ breaking.active=false; breaking.progress=0; }
+
+inline float blockHardness(uint8_t b){
+    switch(b){
+        case B_LEAVES: case B_PLANK: return 0.35f;
+        case B_DIRT: case B_GRASS: case B_SAND: case B_FARMLAND: return 0.45f;
+        case B_LOG: case B_TABLE: return 0.90f;
+        case B_STONE: return 2.20f;
+        case B_IRON_ORE: return 3.00f;
+        default: return 0.5f;
+    }
+}
+// 石质与铁矿必须用镐，铁矿至少石镐
+inline bool canMineBlock(uint8_t b,int kind,int tier){
+    if(b==B_STONE||b==B_IRON_ORE){
+        if(kind!=TK_PICK) return false;
+        if(b==B_IRON_ORE&&tier<1) return false;
+    }
+    return true;
+}
+inline float breakSeconds(uint8_t b,int kind,int tier){
+    bool right=false;
+    if(b==B_LOG||b==B_PLANK||b==B_TABLE) right=(kind==TK_AXE);
+    else if(b==B_STONE||b==B_IRON_ORE) right=(kind==TK_PICK);
+    else if(b==B_GRASS||b==B_DIRT||b==B_SAND||b==B_FARMLAND) right=(kind==TK_SHOVEL);
+    float mul=1.0f;
+    if(right) mul=0.40f+(tier>=0?0.12f*tier:0.0f);
+    else if(kind!=TK_NONE) mul=1.35f;
+    return std::max(0.12f,blockHardness(b)*mul);
+}
+
+// 为每件物品绘制 16x16 像素图标（背景透明）
+void buildItemTiles(){
+    for(int t=NUM_TILES;t<ATLAS_TILES*ATLAS_TILES;t++)
+    for(int y=0;y<TILE_PX;y++)
+    for(int x=0;x<TILE_PX;x++) atlasPixelA(t,x,y,0,0,0,0);
+
+    auto px=[&](int t,int x,int y,int r,int g,int b){ atlasPixelA(t,x,y,r,g,b,255); };
+    auto rect=[&](int t,int x,int y,int w,int h,int r,int g,int b){
+        for(int yy=y;yy<y+h;yy++) for(int xx=x;xx<x+w;xx++) px(t,xx,yy,r,g,b);
+    };
+
+    for(int id=1;id<NUM_ITEMS;id++){
+        int t=itemTile(id);
+        const ItemDef& it=ITEMS[id];
+        int cr=(int)(it.r*255), cg=(int)(it.g*255), cb=(int)(it.b*255);
+
+        if(it.blockID>0){
+            int src=BLOCKS[it.blockID].tile[0];
+            // 功能方块（工作台）图标使用纯黑背景，避免纹理底色过淡看不清
+            bool func=(it.blockID==B_TABLE);
+            if(func)
+                for(int y=0;y<TILE_PX;y++) for(int x=0;x<TILE_PX;x++) atlasPixelA(t,x,y,0,0,0,255);
+            for(int y=0;y<TILE_PX;y++) for(int x=0;x<TILE_PX;x++){
+                if(func && (x<1||y<1||x>=TILE_PX-1||y>=TILE_PX-1)) continue;
+                int ix=func?(x-1):x, iy=func?(y-1):y;
+                if(func){ ix=ix*TILE_PX/(TILE_PX-2); iy=iy*TILE_PX/(TILE_PX-2); }
+                int sx=(src%ATLAS_TILES)*TILE_PX+ix, sy=(src/ATLAS_TILES)*TILE_PX+iy;
+                int dx=(t%ATLAS_TILES)*TILE_PX+x, dy=(t/ATLAS_TILES)*TILE_PX+y;
+                for(int c=0;c<4;c++) g_atlas[(dy*ATLAS_PX+dx)*4+c]=g_atlas[(sy*ATLAS_PX+sx)*4+c];
+            }
+            continue;
+        }
+
+        if(it.kind>=TK_PICK && it.kind<=TK_HOE){
+            if(it.kind==TK_SWORD){
+                rect(t,7,2,2,4,112,74,38);
+                rect(t,5,5,6,2,96,62,32);
+                rect(t,7,7,2,7,cr,cg,cb);
+                rect(t,7,14,2,1,cr,cg,cb);
+            }else{
+                for(int i=0;i<10;i++) rect(t,2+i,13-i,2,2,112,74,38);
+                if(it.kind==TK_PICK){
+                    rect(t,5,10,2,3,cr,cg,cb);
+                    rect(t,13,10,2,3,cr,cg,cb);
+                    rect(t,5,12,10,2,cr,cg,cb);
+                }else if(it.kind==TK_AXE){
+                    rect(t,9,8,5,5,cr,cg,cb);
+                    rect(t,11,12,3,2,cr,cg,cb);
+                }else if(it.kind==TK_SHOVEL){
+                    rect(t,8,11,6,3,cr,cg,cb);
+                }else{
+                    rect(t,9,11,6,2,cr,cg,cb);
+                    rect(t,13,10,2,2,cr,cg,cb);
+                }
+            }
+            continue;
+        }
+
+        if(it.kind==TK_ARMOR){
+            int slot=armorSlot(id);
+            if(slot==0){
+                rect(t,3,7,10,5,cr,cg,cb);
+                rect(t,4,12,8,2,cr,cg,cb);
+                rect(t,2,6,12,2,cr,cg,cb);
+                rect(t,5,13,6,1,cr,cg,cb);
+            }else if(slot==1){
+                rect(t,4,5,8,9,cr,cg,cb);
+                rect(t,2,11,3,5,cr,cg,cb);
+                rect(t,11,11,3,5,cr,cg,cb);
+            }else if(slot==2){
+                rect(t,4,3,3,11,cr,cg,cb);
+                rect(t,9,3,3,11,cr,cg,cb);
+                rect(t,4,13,8,2,cr,cg,cb);
+            }else{
+                rect(t,3,3,4,7,cr,cg,cb);
+                rect(t,9,3,4,7,cr,cg,cb);
+                rect(t,2,3,5,2,cr,cg,cb);
+                rect(t,9,3,5,2,cr,cg,cb);
+            }
+            continue;
+        }
+
+        if(id==I_STICK){
+            for(int i=0;i<12;i++) rect(t,2+i,13-i,2,2,132,96,50);
+        }else if(id==I_APPLE){
+            for(int y=2;y<=12;y++) for(int x=2;x<=13;x++){
+                float dx=(x-7.5f)/5.5f, dy=(y-7.0f)/5.0f;
+                if(dx*dx+dy*dy<=1.0f) px(t,x,y,220+(noise(x,y,3)>0?20:-20),40,40);
+            }
+            rect(t,9,12,3,1,60,130,45);
+        }else if(id==I_IRON_INGOT){
+            rect(t,3,5,10,6,205,210,216);
+            rect(t,4,11,8,1,160,166,172);
+            rect(t,5,4,6,1,235,240,245);
+        }else if(id==I_LEATHER){
+            for(int y=3;y<=12;y++) for(int x=3;x<=12;x++)
+                if((hash2i(x,y)%9)!=0) px(t,x,y,150+(noise(x,y,5)>0?15:-15),98,52);
+        }else if(id==I_WOOL){
+            rect(t,2,3,12,10,232,232,228);
+            for(int i=2;i<=13;i++){
+                if(i%3==0){ px(t,i,2,245,245,240); px(t,i,14,210,210,205); }
+            }
+        }else if(id==I_FEATHER){
+            for(int i=0;i<13;i++) px(t,2+i,2+i,225,225,218);
+            for(int i=1;i<10;i++){ px(t,3+i,2+i,240,240,235); px(t,2+i,3+i,240,240,235); }
+        }else{
+            // 生肉
+            for(int y=4;y<=11;y++) for(int x=3;x<=12;x++){
+                float dx=(x-7.5f)/4.5f, dy=(y-7.5f)/3.8f;
+                if(dx*dx+dy*dy<=1.0f) px(t,x,y,cr,cg,cb);
+            }
+            rect(t,5,3,6,2,238,225,205);
+        }
+    }
+}
+
+// 4 级破坏裂纹：透明背景 + 深色裂缝，挖掘进度越高裂缝越多
+void buildCrackTiles(){
+    for(int s=0;s<4;s++){
+        int t=crackTile(s);
+        for(int y=0;y<TILE_PX;y++) for(int x=0;x<TILE_PX;x++) atlasPixelA(t,x,y,0,0,0,0);
+        int segs=3+s*4;
+        for(int k=0;k<segs;k++){
+            uint32_t h=hash2i(k*13+s*7, 91);
+            int x=(int)(h%13)+1, y=(int)((h>>8)%13)+1;
+            int len=2+(int)((h>>16)%4);
+            int dx=((h>>20)&1)?1:-1, dy=((h>>22)&1)?1:-1;
+            for(int i=0;i<len;i++){
+                int cx=x+i*dx, cy=y+i*dy;
+                atlasPixelA(t,cx,cy,28,28,28,255);
+                atlasPixelA(t,cx+dx,cy,95,95,95,255);
+            }
+        }
+    }
+}
+
+struct Recipe {
+    int result, count;
+    std::string rows[3];
+    int w=0, h=0;
+    bool shapeless=false;
+    std::vector<std::pair<char,int>> keys;
+    std::vector<std::pair<int,int>> loose;
+};
 std::vector<Recipe> recipes;
+
+void addShaped(int result,int count,std::initializer_list<const char*> shape,std::initializer_list<std::pair<char,int>> keys){
+    Recipe r{};
+    r.result=result; r.count=count;
+    int i=0;
+    for(const char* s:shape){ r.rows[i++]=s; r.w=std::max(r.w,(int)strlen(s)); }
+    r.h=i;
+    // 裁掉全空的边框，否则带尾部空格的图形（斧/锄等）永远匹配不上
+    int minX=99,maxX=-1,minY=99,maxY=-1;
+    for(int y=0;y<r.h;y++) for(int x=0;x<r.w;x++)
+        if(r.rows[y][x]!=' '){
+            minX=std::min(minX,x); maxX=std::max(maxX,x);
+            minY=std::min(minY,y); maxY=std::max(maxY,y);
+        }
+    if(maxX<0) return;
+    std::string trimmed[3];
+    for(int y=minY;y<=maxY;y++) trimmed[y-minY]=r.rows[y].substr(minX,maxX-minX+1);
+    for(int y=0;y<3;y++) r.rows[y]=trimmed[y];
+    r.w=maxX-minX+1; r.h=maxY-minY+1;
+    for(auto& k:keys) r.keys.push_back(k);
+    recipes.push_back(r);
+}
+void addShapeless(int result,int count,std::initializer_list<std::pair<int,int>> items){
+    Recipe r{};
+    r.result=result; r.count=count; r.shapeless=true;
+    for(auto& it:items) r.loose.push_back(it);
+    recipes.push_back(r);
+}
 void initRecipes(){
-    recipes.push_back({I_PLANK,     4, {{I_LOG,1}}});
-    recipes.push_back({I_STICK,     4, {{I_PLANK,2}}});
-    recipes.push_back({I_TABLE,     1, {{I_PLANK,4}}});
-    recipes.push_back({I_IRON_INGOT,1, {{I_IRON_ORE,3}}});
+    // 无序：任意位置放 1 个原木 -> 4 木板
+    addShapeless(I_PLANK,4,{{I_LOG,1}});
+    // 有序：2 个木板竖着放 -> 4 木棍（2x2 和 3x3 都能做）
+    addShaped(I_STICK,4,{"P","P"},{{'P',I_PLANK}});
+    addShaped(I_TABLE,1,{"PP","PP"},{{'P',I_PLANK}});
+    addShapeless(I_IRON_INGOT,1,{{I_IRON_ORE,3}});
+
     struct TierRecipe { int mat,pick,sword,axe,shovel,hoe,helmet,chest,legs,boots; };
     TierRecipe tr[] = {
         {I_PLANK,I_WOOD_PICK,I_WOOD_SWORD,I_WOOD_AXE,I_WOOD_SHOVEL,I_WOOD_HOE,I_WOOD_HELMET,I_WOOD_CHEST,I_WOOD_LEGS,I_WOOD_BOOTS},
@@ -411,15 +643,94 @@ void initRecipes(){
         {I_IRON_INGOT,I_IRON_PICK,I_IRON_SWORD,I_IRON_AXE,I_IRON_SHOVEL,I_IRON_HOE,I_IRON_HELMET,I_IRON_CHEST,I_IRON_LEGS,I_IRON_BOOTS}
     };
     for(const TierRecipe& t:tr){
-        recipes.push_back({t.pick,   1, {{t.mat,3},{I_STICK,2}}});
-        recipes.push_back({t.sword,  1, {{t.mat,2},{I_STICK,1}}});
-        recipes.push_back({t.axe,    1, {{t.mat,3},{I_STICK,2}}});
-        recipes.push_back({t.shovel, 1, {{t.mat,1},{I_STICK,2}}});
-        recipes.push_back({t.hoe,    1, {{t.mat,2},{I_STICK,2}}});
-        recipes.push_back({t.helmet, 1, {{t.mat,5}}});
-        recipes.push_back({t.chest,  1, {{t.mat,8}}});
-        recipes.push_back({t.legs,   1, {{t.mat,7}}});
-        recipes.push_back({t.boots,  1, {{t.mat,4}}});
+        addShaped(t.pick,   1,{"MMM"," S "," S "},{{'M',t.mat},{'S',I_STICK}});
+        addShaped(t.sword,  1,{" M "," M "," S "},{{'M',t.mat},{'S',I_STICK}});
+        addShaped(t.axe,    1,{"MM ","MS "," S "},{{'M',t.mat},{'S',I_STICK}});
+        addShaped(t.shovel, 1,{" M "," S "," S "},{{'M',t.mat},{'S',I_STICK}});
+        addShaped(t.hoe,    1,{"MM "," S "," S "},{{'M',t.mat},{'S',I_STICK}});
+        addShaped(t.helmet, 1,{"MMM","M M"},{{'M',t.mat}});
+        addShaped(t.chest,  1,{"M M","MMM","MMM"},{{'M',t.mat}});
+        addShaped(t.legs,   1,{"MMM","M M","M M"},{{'M',t.mat}});
+        addShaped(t.boots,  1,{"M M","M M"},{{'M',t.mat}});
+    }
+}
+
+// 合成网格状态：背包 2x2 使用索引 0,1,3,4；工作台使用全部 9 格
+struct CraftGrid { int item[9]={0}, count[9]={0}; };
+CraftGrid invCraft, tableCraft;
+
+struct CraftMatch { int recipe=-1; int result=0; int count=0; int used[9]={0}; };
+
+CraftMatch matchRecipe(const CraftGrid& g,int gridSize){
+    CraftMatch best{};
+    for(int ri=0;ri<(int)recipes.size();ri++){
+        const Recipe& r=recipes[ri];
+        int used[9]={0};
+        bool ok=false;
+        if(r.shapeless){
+            int needTotal=0;
+            for(auto& n:r.loose) needTotal+=n.second;
+            int haveTotal=0;
+            for(int i=0;i<9;i++) if(g.item[i]>0) haveTotal+=std::min(g.count[i],1);
+            if(haveTotal!=needTotal) continue;
+            std::vector<std::pair<int,int>> left=r.loose;
+            for(int i=0;i<9&&!left.empty();i++){
+                if(g.item[i]<=0||g.count[i]<=0) continue;
+                for(size_t k=0;k<left.size();k++){
+                    if(left[k].first==g.item[i]&&left[k].second>0){
+                        left[k].second--; used[i]=1;
+                        if(left[k].second==0) left.erase(left.begin()+k);
+                        break;
+                    }
+                }
+            }
+            ok=left.empty();
+        }else{
+            if(r.w>gridSize||r.h>gridSize) continue;
+            int minX=3,maxX=-1,minY=3,maxY=-1;
+            for(int y=0;y<3;y++) for(int x=0;x<3;x++){
+                if(g.item[y*3+x]>0&&g.count[y*3+x]>0){
+                    minX=std::min(minX,x); maxX=std::max(maxX,x);
+                    minY=std::min(minY,y); maxY=std::max(maxY,y);
+                }
+            }
+            if(maxX<0) continue;
+            for(int rot=0;rot<4&&!ok;rot++){
+                int rw=(rot%2)?r.h:r.w, rh=(rot%2)?r.w:r.h;
+                if(rw!=maxX-minX+1||rh!=maxY-minY+1) continue;
+                bool good=true;
+                int local[9]={0};
+                for(int y=0;y<rh&&good;y++) for(int x=0;x<rw;x++){
+                    char ch=' ';
+                    if(rot==0) ch=r.rows[y][x];
+                    else if(rot==1) ch=r.rows[r.h-1-x][y];
+                    else if(rot==2) ch=r.rows[r.h-1-y][r.w-1-x];
+                    else ch=r.rows[x][r.w-1-y];
+                    int gi=(minY+y)*3+(minX+x);
+                    if(ch==' '){ if(g.item[gi]>0&&g.count[gi]>0) good=false; }
+                    else{
+                        int want=0;
+                        for(auto& k:r.keys) if(k.first==ch){ want=k.second; break; }
+                        if(g.item[gi]!=want||g.count[gi]<=0){ good=false; break; }
+                        local[gi]=1;
+                    }
+                    if(!good) break;
+                }
+                if(good){ ok=true; for(int i=0;i<9;i++) used[i]=local[i]; }
+            }
+        }
+        if(ok){ best.recipe=ri; best.result=r.result; best.count=r.count; for(int i=0;i<9;i++) best.used[i]=used[i]; break; }
+    }
+    return best;
+}
+
+CraftGrid& activeGrid(bool table){ return table?tableCraft:invCraft; }
+CraftMatch currentMatch(bool table){ return matchRecipe(activeGrid(table),table?9:4); }
+
+void consumeGrid(CraftGrid& g,const int used[9]){
+    for(int i=0;i<9;i++) if(used[i]){
+        g.count[i]--;
+        if(g.count[i]<=0){ g.item[i]=0; g.count[i]=0; }
     }
 }
 
@@ -543,7 +854,6 @@ bool craftingOpen=false, inventoryOpen=false;
 int cursorItem=0, cursorCount=0;
 float hotbarNameTimer=0;
 int hotbarNameSlot=-1;
-int craftPage=0;
 
 // ============================================================
 //  顶点 & 网格
@@ -673,6 +983,23 @@ void buildUnitCube(std::vector<Vertex>& v, std::vector<uint32_t>& ind){
         ind.push_back(base+0); ind.push_back(base+2); ind.push_back(base+3);
     }
 }
+// 与单位立方体相同的 24 顶点，但每个面使用指定方块的图集 UV（手持方块 / 裂纹覆盖层）
+void buildTiledCube(std::vector<Vertex>& v,uint8_t block,int tileOverride=-1){
+    v.clear(); v.reserve(24);
+    for(int f=0;f<6;f++){
+        int tile=(tileOverride>=0)?tileOverride:BLOCKS[block].tile[f];
+        float shade=(f==2)?1.0f:((f==3)?0.55f:0.82f);
+        for(int i=0;i<4;i++){
+            Vertex vv;
+            vv.x=(float)FACES[f][i][0]; vv.y=(float)FACES[f][i][1]; vv.z=(float)FACES[f][i][2];
+            vv.nx=FN[f][0]; vv.ny=FN[f][1]; vv.nz=FN[f][2];
+            vv.r=shade; vv.g=shade; vv.b=shade;
+            tileUV(tile,i,vv.u,vv.v);
+            v.push_back(vv);
+        }
+    }
+}
+
 void buildUnitQuad(std::vector<Vertex>& v, std::vector<uint32_t>& ind){
     v={
         {0,0,0, 0,0,1, 1,1,1, 0,0}, {1,0,0, 0,0,1, 1,1,1, 0,0},
@@ -791,14 +1118,19 @@ in vec3 vWorldPos;
 uniform vec3 uEye;
 uniform int uUseFog;
 uniform int uUseTex;
+uniform int uUnlit;
 uniform sampler2D uTex;
 out vec4 FragColor;
 void main(){
     vec3 N = normalize(vNormal);
     vec3 L = normalize(vec3(0.4,0.9,0.3));
     float diff = max(dot(N,L),0.0);
-    vec3 col = vColor * (0.45 + diff*0.65);
-    if (uUseTex == 1) col *= texture(uTex, vUV).rgb;
+    vec3 col = (uUnlit==1) ? vColor : vColor * (0.45 + diff*0.65);
+    if (uUseTex == 1) {
+        vec4 texel = texture(uTex, vUV);
+        if (texel.a < 0.5) discard;
+        col *= texel.rgb;
+    }
     if (uUseFog == 1) {
         float dist = length(vWorldPos - uEye);
         float fog = clamp(1.0 - exp(-dist*0.016), 0.0, 0.9);
@@ -828,8 +1160,9 @@ GLuint makeProg(const char* vs,const char* fs){
 }
 
 GLuint g_prog;
-GLint uMVP,uModel,uTint,uEye,uUseFog,uUseTex,uTex;
+GLint uMVP,uModel,uTint,uEye,uUseFog,uUseTex,uUnlit,uTex;
 GLuint cubeVAO,cubeVBO,cubeEBO;
+GLuint heldCubeVAO,heldCubeVBO;  // 手持方块：按方块各面贴图，逐帧更新 UV
 GLuint quadVAO,quadVBO,quadEBO;
 GLuint textVAO,textVBO,textEBO;
 size_t cubeIdxCount=0, quadIdxCount=0;
@@ -957,17 +1290,121 @@ int heldItem(){
     return player.invCount[s]>0?player.invItem[s]:0;
 }
 
-bool canCraft(const Recipe& r){
-    for(auto& need:r.need) if(countItem(need.first)<need.second) return false;
-    return true;
+// 输出槽缓存：放好材料后显示产物，取走时才消耗材料（与原版一致）
+int craftOutItem[2]={0,0}, craftOutCount[2]={0,0};
+bool craftOutConsumed[2]={false,false};
+
+void resetOutput(bool table){
+    int ti=table?1:0;
+    craftOutItem[ti]=0; craftOutCount[ti]=0; craftOutConsumed[ti]=false;
 }
-bool doCraft(int idx){
-    if(idx<0||idx>=(int)recipes.size()) return false;
-    Recipe& r=recipes[idx];
-    if(!canCraft(r)) return false;
-    for(auto& need:r.need) consumeItem(need.first,need.second);
-    addItem(r.result,r.count);
-    return true;
+void refreshOutput(bool table){
+    int ti=table?1:0;
+    if(craftOutConsumed[ti]){
+        if(craftOutCount[ti]<=0) resetOutput(table);
+        return;
+    }
+    CraftMatch m=currentMatch(table);
+    if(m.recipe<0){ craftOutItem[ti]=0; craftOutCount[ti]=0; return; }
+    if(craftOutItem[ti]!=m.result){ craftOutItem[ti]=m.result; craftOutCount[ti]=m.count; }
+}
+
+enum SlotType { SLOT_NONE=0, SLOT_INV, SLOT_CRAFT, SLOT_OUT, SLOT_ARMOR };
+
+void clickSlot(SlotType type,int idx,bool right,bool shift,bool table){
+    if(type==SLOT_OUT){
+        int ti=table?1:0;
+        refreshOutput(table);
+        if(craftOutCount[ti]<=0) return;
+        int item=craftOutItem[ti];
+        if(shift){
+            for(int k=0;k<64;k++){
+                refreshOutput(table);
+                if(craftOutCount[ti]<=0) break;
+                if(!addItem(craftOutItem[ti],craftOutCount[ti])) break;
+                CraftGrid& g=activeGrid(table);
+                CraftMatch m=currentMatch(table);
+                if(!craftOutConsumed[ti]&&m.recipe>=0) consumeGrid(g,m.used);
+                resetOutput(table);
+            }
+            return;
+        }
+        if(cursorItem!=0&&cursorItem!=item) return;
+        int space=ITEMS[item].stackMax-(cursorItem==item?cursorCount:0);
+        int n=std::min(right?1:craftOutCount[ti],space);
+        if(n<=0) return;
+        CraftGrid& g=activeGrid(table);
+        CraftMatch m=currentMatch(table);
+        if(!craftOutConsumed[ti]&&m.recipe>=0){ consumeGrid(g,m.used); craftOutConsumed[ti]=true; }
+        cursorItem=item; cursorCount+=n; craftOutCount[ti]-=n;
+        if(craftOutCount[ti]<=0) resetOutput(table);
+        return;
+    }
+    if(type==SLOT_ARMOR){
+        int& a=player.armor[idx];
+        if(!right){
+            if(cursorItem>0&&isArmor(cursorItem)&&armorSlot(cursorItem)==idx){
+                int old=a; a=cursorItem;
+                cursorItem=old; cursorCount=(old>0?1:0);
+            }else if(cursorItem==0&&a>0){
+                cursorItem=a; cursorCount=1; a=0;
+            }
+        }else{
+            if(cursorItem==0&&a>0){ cursorItem=a; cursorCount=1; a=0; }
+            else if(isArmor(cursorItem)&&armorSlot(cursorItem)==idx){
+                int old=a; a=cursorItem; cursorItem=old; cursorCount=(old>0?1:0);
+            }
+        }
+        return;
+    }
+
+    int* sItem=nullptr; int* sCount=nullptr;
+    CraftGrid& g=activeGrid(table);
+    if(type==SLOT_INV){ sItem=&player.invItem[idx]; sCount=&player.invCount[idx]; }
+    else if(type==SLOT_CRAFT){ sItem=&g.item[idx]; sCount=&g.count[idx]; }
+    else return;
+
+    if(shift){
+        if(type==SLOT_INV&&*sItem>0){
+            for(int k=0;k<9;k++){
+                if(!table&&!(k==0||k==1||k==3||k==4)) continue;
+                if(g.item[k]==0||g.count[k]==0){
+                    g.item[k]=*sItem; g.count[k]=*sCount;
+                    *sItem=0; *sCount=0; break;
+                }
+            }
+            resetOutput(table);
+        }else if(type==SLOT_CRAFT&&*sItem>0){
+            addItem(*sItem,*sCount); *sItem=0; *sCount=0;
+            resetOutput(table);
+        }
+        return;
+    }
+
+    if(!right){
+        if(cursorItem==0){
+            if(*sItem>0&&*sCount>0){ cursorItem=*sItem; cursorCount=*sCount; *sItem=0; *sCount=0; }
+        }else{
+            if(*sItem==0||*sCount==0){ *sItem=cursorItem; *sCount=cursorCount; cursorItem=0; cursorCount=0; }
+            else if(*sItem==cursorItem){
+                int add=std::min(ITEMS[cursorItem].stackMax-*sCount,cursorCount);
+                *sCount+=add; cursorCount-=add;
+                if(cursorCount<=0){ cursorItem=0; cursorCount=0; }
+            }else{ std::swap(*sItem,cursorItem); std::swap(*sCount,cursorCount); }
+        }
+    }else{
+        if(cursorItem==0){
+            if(*sItem>0&&*sCount>0){
+                int half=(*sCount+1)/2;
+                cursorItem=*sItem; cursorCount=half; *sCount-=half;
+                if(*sCount<=0){ *sItem=0; *sCount=0; }
+            }
+        }else{
+            if(*sItem==0||*sCount==0){ *sItem=cursorItem; *sCount=1; cursorCount--; if(cursorCount<=0){cursorItem=0;cursorCount=0;} }
+            else if(*sItem==cursorItem&&*sCount<ITEMS[cursorItem].stackMax){ (*sCount)++; cursorCount--; if(cursorCount<=0){cursorItem=0;cursorCount=0;} }
+        }
+    }
+    if(type==SLOT_CRAFT) resetOutput(table);
 }
 void damagePlayer(int dmg){
     if(player.dead||dmg<=0) return;
@@ -1091,6 +1528,8 @@ void initPlayer(){
     player.attackCooldown=player.handSwing=0;
     for(int i=0;i<36;i++){ player.invItem[i]=0; player.invCount[i]=0; }
     for(int i=0;i<4;i++) player.armor[i]=0;
+    for(int i=0;i<9;i++){ invCraft.item[i]=0; invCraft.count[i]=0; tableCraft.item[i]=0; tableCraft.count[i]=0; }
+    for(int i=0;i<2;i++){ craftOutItem[i]=0; craftOutCount[i]=0; craftOutConsumed[i]=false; }
     addItem(I_LOG,8);
     addItem(I_TABLE,1);
 }
@@ -1098,58 +1537,86 @@ void initPlayer(){
 // ============================================================
 //  背包布局
 // ============================================================
-const int INV_COLS=9, INV_MAIN_ROWS=3;
-const float INV_SLOT=56.0f, INV_GAP=6.0f, INV_PAD=30.0f, INV_EXTRA_GAP=16.0f;
-struct SlotLayout { float x,y,size; int index; };
-void computeInventoryLayout(float fbW,float fbH,SlotLayout slots[36]){
-    float stride=INV_SLOT+INV_GAP;
-    float gridW=INV_COLS*INV_SLOT+(INV_COLS-1)*INV_GAP;
-    float panelW=gridW+2*INV_PAD;
-    float panelH=2*INV_PAD+4*INV_SLOT+2*INV_GAP+INV_EXTRA_GAP;
-    float panelX=(fbW-panelW)*0.5f;
-    float panelTopY=(fbH-panelH)*0.5f+panelH;
-    float mainX=panelX+INV_PAD;
-    float mainRow0Top=panelTopY-INV_PAD;
-    int k=0;
-    for(int r=0;r<INV_MAIN_ROWS;r++){
-        float rowTop=mainRow0Top-r*stride;
-        for(int c=0;c<INV_COLS;c++){
-            slots[k].x=mainX+c*stride; slots[k].y=rowTop-INV_SLOT;
-            slots[k].size=INV_SLOT; slots[k].index=9+r*INV_COLS+c; k++;
+struct UISlots {
+    float slot, armorSize;
+    float inv[36][2];
+    float craft[9][2];
+    float out[2];
+    float armor[4][2];
+    float panelX,panelY,panelW,panelH;
+    float arrowX,arrowY,arrowW;
+    bool table;
+};
+
+UISlots computeUILayout(float fbW,float fbH,bool table){
+    UISlots u{};
+    u.table=table;
+    float sc=std::min(1.0f,std::min((fbH-30.0f)/560.0f,(fbW-30.0f)/660.0f));
+    if(sc<0.45f) sc=0.45f;
+    u.slot=56.0f*sc;
+    float gap=6.0f*sc, pad=22.0f*sc;
+    int rows=table?3:2;
+    float topH=rows*u.slot+(rows-1)*gap;
+    float invH=3*u.slot+2*gap+gap+u.slot;
+    u.panelW=9*u.slot+8*gap+2*pad;
+    u.panelH=pad+topH+2*gap+invH+pad;
+    u.panelX=(fbW-u.panelW)*0.5f;
+    u.panelY=(fbH-u.panelH)*0.5f;
+    float craftX=u.panelX+pad, craftY=u.panelY+pad;
+    float craftW=(table?3:2)*u.slot+((table?3:2)-1)*gap;
+    for(int i=0;i<9;i++){ u.craft[i][0]=0; u.craft[i][1]=0; }
+    if(table){
+        for(int r=0;r<3;r++) for(int c=0;c<3;c++){
+            u.craft[r*3+c][0]=craftX+c*(u.slot+gap);
+            u.craft[r*3+c][1]=craftY+r*(u.slot+gap);
+        }
+    }else{
+        int map[4]={0,1,3,4};
+        for(int r=0;r<2;r++) for(int c=0;c<2;c++){
+            u.craft[map[r*2+c]][0]=craftX+c*(u.slot+gap);
+            u.craft[map[r*2+c]][1]=craftY+r*(u.slot+gap);
         }
     }
-    float hotbarTop=mainRow0Top-3*stride+INV_GAP-INV_EXTRA_GAP;
-    for(int c=0;c<INV_COLS;c++){
-        slots[k].x=mainX+c*stride; slots[k].y=hotbarTop-INV_SLOT;
-        slots[k].size=INV_SLOT; slots[k].index=c; k++;
+    u.arrowX=craftX+craftW+gap*0.6f;
+    u.arrowY=craftY+topH*0.5f;
+    u.arrowW=gap*2.2f;
+    u.out[0]=craftX+craftW+2*gap+u.arrowW;
+    u.out[1]=craftY+(topH-u.slot)*0.5f;
+
+    u.armorSize=20.0f*sc;
+    for(int i=0;i<4;i++){
+        u.armor[i][0]=u.panelX+u.panelW-pad-4*(u.armorSize+4*sc)+i*(u.armorSize+4*sc);
+        u.armor[i][1]=u.panelY+pad;
     }
+
+    float invX=u.panelX+pad, invY=u.panelY+pad+topH+2*gap;
+    for(int r=0;r<3;r++) for(int c=0;c<9;c++){
+        int idx=9+r*9+c;
+        u.inv[idx][0]=invX+c*(u.slot+gap);
+        u.inv[idx][1]=invY+r*(u.slot+gap);
+    }
+    float hotY=invY+3*u.slot+2*gap+gap;
+    for(int c=0;c<9;c++){
+        u.inv[c][0]=invX+c*(u.slot+gap);
+        u.inv[c][1]=hotY;
+    }
+    return u;
 }
 
-// 通用物品图标（使用外部传入的矩形绘制函数）
-template<typename DrawRect>
-void drawItemIcon(int id,float x,float y,float s,DrawRect drawRect){
-    if(id<=0||id>=NUM_ITEMS) return;
-    const ItemDef& it=ITEMS[id];
-    if(it.kind==TK_PICK||it.kind==TK_AXE||it.kind==TK_SHOVEL||it.kind==TK_HOE||it.kind==TK_SWORD){
-        drawRect(x+s*0.44f,y+s*0.15f,s*0.12f,s*0.72f,0.42f,0.29f,0.15f);
-        if(it.kind==TK_SWORD){
-            drawRect(x+s*0.40f,y+s*0.55f,s*0.20f,s*0.35f,it.r,it.g,it.b);
-            drawRect(x+s*0.28f,y+s*0.48f,s*0.44f,s*0.08f,it.r*0.8f,it.g*0.8f,it.b*0.8f);
-        }else if(it.kind==TK_PICK){
-            drawRect(x+s*0.20f,y+s*0.70f,s*0.60f,s*0.10f,it.r,it.g,it.b);
-        }else if(it.kind==TK_AXE){
-            drawRect(x+s*0.50f,y+s*0.62f,s*0.32f,s*0.18f,it.r,it.g,it.b);
-        }else if(it.kind==TK_SHOVEL){
-            drawRect(x+s*0.30f,y+s*0.70f,s*0.40f,s*0.12f,it.r,it.g,it.b);
-        }else{
-            drawRect(x+s*0.50f,y+s*0.66f,s*0.36f,s*0.09f,it.r,it.g,it.b);
-        }
-    }else if(it.kind==TK_ARMOR){
-        drawRect(x+s*0.22f,y+s*0.18f,s*0.56f,s*0.64f,it.r,it.g,it.b);
-        drawRect(x+s*0.34f,y+s*0.08f,s*0.32f,s*0.16f,it.r*0.9f,it.g*0.9f,it.b*0.9f);
-    }else{
-        drawRect(x+s*0.12f,y+s*0.12f,s*0.76f,s*0.76f,it.r,it.g,it.b);
+SlotType hitUISlot(const UISlots& u,float mx,float my,bool table,int& idx){
+    auto inside=[&](float x,float y,float s){ return mx>=x&&mx<x+s&&my>=y&&my<y+s; };
+    int ti=table?1:0;
+    if(inside(u.out[0],u.out[1],u.slot)){ idx=0; return SLOT_OUT; }
+    for(int k=0;k<9;k++){
+        if((!table)&&!(k==0||k==1||k==3||k==4)) continue;
+        if(inside(u.craft[k][0],u.craft[k][1],u.slot)){ idx=k; return SLOT_CRAFT; }
     }
+    for(int k=0;k<4;k++)
+        if(inside(u.armor[k][0],u.armor[k][1],u.armorSize)){ idx=k; return SLOT_ARMOR; }
+    for(int k=0;k<36;k++)
+        if(inside(u.inv[k][0],u.inv[k][1],u.slot)){ idx=k; return SLOT_INV; }
+    (void)ti;
+    return SLOT_NONE;
 }
 
 // ============================================================
@@ -1193,11 +1660,13 @@ int main(){
     uEye=glGetUniformLocation(g_prog,"uEye");
     uUseFog=glGetUniformLocation(g_prog,"uUseFog");
     uUseTex=glGetUniformLocation(g_prog,"uUseTex");
+    uUnlit=glGetUniformLocation(g_prog,"uUnlit");
     uTex=glGetUniformLocation(g_prog,"uTex");
     glUseProgram(g_prog);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D,g_texAtlas);
     glUniform1i(uTex,0);
+    glUniform1i(uUnlit,0);
 
     glGenVertexArrays(1,&cubeVAO); glGenBuffers(1,&cubeVBO); glGenBuffers(1,&cubeEBO);
     glGenVertexArrays(1,&quadVAO); glGenBuffers(1,&quadVBO); glGenBuffers(1,&quadEBO);
@@ -1212,6 +1681,10 @@ int main(){
         glBufferData(GL_ELEMENT_ARRAY_BUFFER,ci.size()*sizeof(uint32_t),ci.data(),GL_STATIC_DRAW);
         cubeIdxCount=ci.size();
         setupStaticMesh(cubeVAO,cubeVBO,cubeEBO);
+    }
+    {
+        glGenVertexArrays(1,&heldCubeVAO); glGenBuffers(1,&heldCubeVBO);
+        setupStaticMesh(heldCubeVAO,heldCubeVBO,cubeEBO);
     }
     {
         std::vector<Vertex> qv; std::vector<uint32_t> qi;
@@ -1237,8 +1710,6 @@ int main(){
     double fpsTimer=0;
     int fpsCount=0;
     bool prevInvKey=false;
-    bool prevCraftKey[7]={false};
-    bool prevPagePrev=false,prevPageNext=false;
     int prevSelected=0;
 
     while(!glfwWindowShouldClose(win)){
@@ -1247,6 +1718,7 @@ int main(){
         float dt=(float)(now-lastTime);
         lastTime=now;
         if(dt>0.1f) dt=0.1f;
+        if(inventoryOpen||craftingOpen||player.dead) resetBreaking();
 
         // ESC
         if(keys[GLFW_KEY_ESCAPE]){
@@ -1284,63 +1756,16 @@ int main(){
         glfwGetWindowSize(win,&winW,&winH);
         float mouseFbX=(float)cursorX*(float)fbW/(float)(winW>0?winW:1);
         float mouseFbY=(float)(winH-cursorY)*(float)fbH/(float)(winH>0?winH:1);
-        SlotLayout slots[36];
-        computeInventoryLayout((float)fbW,(float)fbH,slots);
-
-        if(inventoryOpen){
-            int hovered=-1;
-            for(int i=0;i<36;i++)
-                if(mouseFbX>=slots[i].x&&mouseFbX<slots[i].x+slots[i].size&&
-                   mouseFbY>=slots[i].y&&mouseFbY<slots[i].y+slots[i].size){ hovered=slots[i].index; break; }
-
-            if(mouseLeft&&!mouseLeftPrev&&hovered>=0){
-                int& sItem=player.invItem[hovered];
-                int& sCount=player.invCount[hovered];
-                if(cursorItem==0){
-                    if(sItem>0&&sCount>0){ cursorItem=sItem; cursorCount=sCount; sItem=0; sCount=0; }
-                }else{
-                    if(sItem==0||sCount==0){ sItem=cursorItem; sCount=cursorCount; cursorItem=0; cursorCount=0; }
-                    else if(sItem==cursorItem){
-                        int add=std::min(ITEMS[cursorItem].stackMax-sCount,cursorCount);
-                        sCount+=add; cursorCount-=add;
-                        if(cursorCount<=0){ cursorItem=0; cursorCount=0; }
-                    }else{ std::swap(sItem,cursorItem); std::swap(sCount,cursorCount); }
-                }
-            }
-            if(mouseRight&&!mouseRightPrev&&hovered>=0){
-                int& sItem=player.invItem[hovered];
-                int& sCount=player.invCount[hovered];
-                if(cursorItem==0&&isArmor(sItem)&&sCount>0){
-                    int as=armorSlot(sItem);
-                    int old=player.armor[as];
-                    player.armor[as]=sItem;
-                    if(old>0){ sItem=old; sCount=1; }
-                    else{ sItem=0; sCount=0; }
-                }else if(cursorItem==0){
-                    if(sItem>0&&sCount>0){
-                        int half=(sCount+1)/2;
-                        cursorItem=sItem; cursorCount=half; sCount-=half;
-                        if(sCount<=0){ sItem=0; sCount=0; }
-                    }
-                }else{
-                    if(sItem==0||sCount==0){ sItem=cursorItem; sCount=1; cursorCount--; if(cursorCount<=0){cursorItem=0;cursorCount=0;} }
-                    else if(sItem==cursorItem&&sCount<ITEMS[cursorItem].stackMax){
-                        sCount++; cursorCount--; if(cursorCount<=0){cursorItem=0;cursorCount=0;}
-                    }
-                }
-            }
-        }
-
-        if(craftingOpen){
-            int pages=(int)((recipes.size()+5)/6);
-            for(int i=0;i<6;i++) if(keys[GLFW_KEY_1+i]&&!prevCraftKey[i]) doCraft(craftPage*6+i);
-            bool pPrev=keys[GLFW_KEY_Z], pNext=keys[GLFW_KEY_X];
-            if(pPrev&&!prevPagePrev) craftPage=(craftPage-1+pages)%pages;
-            if(pNext&&!prevPageNext) craftPage=(craftPage+1)%pages;
-            prevPagePrev=pPrev; prevPageNext=pNext;
-            for(int i=0;i<6;i++) prevCraftKey[i]=keys[GLFW_KEY_1+i];
-            mouseLeftPrev=mouseLeft; mouseRightPrev=mouseRight;
-        }else if(!player.dead&&!inventoryOpen){
+        UISlots ui=computeUILayout((float)fbW,(float)fbH,craftingOpen);
+        if(inventoryOpen||craftingOpen){
+            refreshOutput(craftingOpen);
+            int idx=-1;
+            SlotType st=hitUISlot(ui,mouseFbX,mouseFbY,craftingOpen,idx);
+            bool shift=keys[GLFW_KEY_LEFT_SHIFT]||keys[GLFW_KEY_RIGHT_SHIFT];
+            if(mouseLeft&&!mouseLeftPrev&&st!=SLOT_NONE) clickSlot(st,idx,false,shift,craftingOpen);
+            if(mouseRight&&!mouseRightPrev&&st!=SLOT_NONE) clickSlot(st,idx,true,shift,craftingOpen);
+            refreshOutput(craftingOpen);
+        }else if(!player.dead){
             // 移动
             Vec3 moveDir={0,0,0};
             if(keys[GLFW_KEY_W]) moveDir=moveDir+fwdFlat;
@@ -1399,31 +1824,40 @@ int main(){
                     else if(heldKind==TK_AXE) dmg=2+heldTier*2;
                     else if(heldKind==TK_PICK) dmg=2+heldTier;
                     damageEntity(h.entity,dmg);
-                }else if(h.hit){
-                    uint8_t blk=h.block;
-                    if(heldKind==TK_HOE&&(blk==B_GRASS||blk==B_DIRT)){
-                        setB(h.x,h.y,h.z,B_FARMLAND);
-                    }else{
-                        bool ok=true;
-                        if(blk==B_STONE||blk==B_IRON_ORE){
-                            ok=(heldKind==TK_PICK)&&(blk==B_STONE||heldTier>=1);
-                        }else if(blk==B_LOG||blk==B_PLANK||blk==B_TABLE||blk==B_LEAVES){
-                            ok=true; // 徒手也可采集，斧头效率相同
-                        }
-                        if(ok){
-                            setB(h.x,h.y,h.z,B_AIR);
-                            int drop=blockToItem(blk);
-                            if(drop>0) addItem(drop,1);
-                            if(blk==B_GRASS && rand()%100<25) addItem(I_APPLE,1);
-                        }
-                    }
+                }else if(h.hit&&heldKind==TK_HOE&&(h.block==B_GRASS||h.block==B_DIRT)){
+                    // 锄地仍是瞬时动作，不需要挖掘进度
+                    setB(h.x,h.y,h.z,B_FARMLAND);
+                    resetBreaking();
                 }
             }
+            // 方块不再瞬间破坏：按住左键持续挖掘同一格，累计到 1 才掉落
+            if(mouseLeft&&!player.dead){
+                RayHit bh=raycast(eye,fwd,5.0f,false);
+                if(bh.hit&&bh.block!=B_AIR&&canMineBlock(bh.block,heldKind,heldTier)){
+                    if(!breaking.active||breaking.x!=bh.x||breaking.y!=bh.y||breaking.z!=bh.z){
+                        breaking.active=true;
+                        breaking.x=bh.x; breaking.y=bh.y; breaking.z=bh.z;
+                        breaking.block=bh.block; breaking.progress=0;
+                    }
+                    breaking.progress+=dt/breakSeconds(breaking.block,heldKind,heldTier);
+                    if(breaking.progress>=1.0f){
+                        uint8_t blk=breaking.block;
+                        if(getB(bh.x,bh.y,bh.z)==blk){
+                            setB(bh.x,bh.y,bh.z,B_AIR);
+                            int drop=blockToItem(blk);
+                            if(drop>0) addItem(drop,1);
+                            if(blk==B_GRASS&&rand()%100<25) addItem(I_APPLE,1);
+                        }
+                        resetBreaking();
+                    }
+                }else resetBreaking();
+            }else resetBreaking();
+
             if(mouseRight&&!mouseRightPrev){
                 RayHit h=raycast(eye,fwd,5.0f,false);
                 if(h.hit){
                     if(h.block==B_TABLE){
-                        craftingOpen=true; craftPage=0;
+                        craftingOpen=true;
                         glfwSetInputMode(win,GLFW_CURSOR,GLFW_CURSOR_NORMAL);
                     }else{
                         int hID=heldItem();
@@ -1445,17 +1879,13 @@ int main(){
             if(player.selected!=prevSelected){ hotbarNameTimer=2.5f; hotbarNameSlot=player.selected; }
             prevSelected=player.selected;
 
-            static bool prevC=false,prevV=false,prevT=false,prevF=false;
-            bool cNow=keys[GLFW_KEY_C],vNow=keys[GLFW_KEY_V];
-            bool tNow=keys[GLFW_KEY_T],fNow=keys[GLFW_KEY_F];
-            if(cNow&&!prevC) doCraft(0);
-            if(vNow&&!prevV) doCraft(1);
-            if(tNow&&!prevT) doCraft(2);
+            static bool prevF=false;
+            bool fNow=keys[GLFW_KEY_F];
             if(fNow&&!prevF&&player.hunger<20){
                 int foods[]={I_APPLE,I_BEEF,I_PORK,I_MUTTON,I_CHICKEN_MEAT};
                 for(int fd:foods) if(consumeItem(fd,1)){ player.hunger=std::min(20,player.hunger+6); break; }
             }
-            prevC=cNow; prevV=vNow; prevT=tNow; prevF=fNow;
+            prevF=fNow;
         }
 
         if(hotbarNameTimer>0) hotbarNameTimer-=dt;
@@ -1478,6 +1908,7 @@ int main(){
         // 世界（带纹理）
         glUniform1i(uUseFog,1);
         glUniform1i(uUseTex,1);
+        glUniform1i(uUnlit,0);
         glUniformMatrix4fv(uMVP,1,GL_FALSE,vp.m);
         glUniformMatrix4fv(uModel,1,GL_FALSE,idm.m);
         glUniform3f(uTint,1,1,1);
@@ -1488,6 +1919,25 @@ int main(){
             if(!c->idxCount) continue;
             glBindVertexArray(c->vao);
             glDrawElements(GL_TRIANGLES,(GLsizei)c->idxCount,GL_UNSIGNED_INT,0);
+        }
+
+        // 挖掘裂纹覆盖层：略微放大目标方块，只绘制透明裂纹图集上的深色像素
+        if(breaking.active&&breaking.progress>0.02f&&
+           getB(breaking.x,breaking.y,breaking.z)==breaking.block){
+            static std::vector<Vertex> crackVerts;
+            int stage=std::min(3,(int)(breaking.progress*4.0f));
+            buildTiledCube(crackVerts,breaking.block,crackTile(stage));
+            Mat4 model=Mat4::trans(breaking.x-0.006f,breaking.y-0.006f,breaking.z-0.006f)*
+                       Mat4::scal(1.012f,1.012f,1.012f);
+            glUniform1i(uUseFog,0); glUniform1i(uUseTex,1); glUniform1i(uUnlit,1);
+            glUniformMatrix4fv(uMVP,1,GL_FALSE,(vp*model).m);
+            glUniformMatrix4fv(uModel,1,GL_FALSE,model.m);
+            glUniform3f(uTint,1,1,1);
+            glBindVertexArray(heldCubeVAO);
+            glBindBuffer(GL_ARRAY_BUFFER,heldCubeVBO);
+            glBufferData(GL_ARRAY_BUFFER,crackVerts.size()*sizeof(Vertex),crackVerts.data(),GL_DYNAMIC_DRAW);
+            glDrawElements(GL_TRIANGLES,(GLsizei)cubeIdxCount,GL_UNSIGNED_INT,0);
+            glUniform1i(uUseTex,0); glUniform1i(uUnlit,0); glUniform1i(uUseFog,1);
         }
 
         // 实体（纯色）
@@ -1541,6 +1991,22 @@ int main(){
                 glBindVertexArray(cubeVAO);
                 glDrawElements(GL_TRIANGLES,(GLsizei)cubeIdxCount,GL_UNSIGNED_INT,0);
             };
+            static std::vector<Vertex> heldVerts;
+            auto drawHeldBlock=[&](Vec3 c,Vec3 s,uint8_t block){
+                buildTiledCube(heldVerts,block);
+                Mat4 model=Mat4::trans(c.x-s.x*0.5f,c.y-s.y*0.5f,c.z-s.z*0.5f)*Mat4::scal(s.x,s.y,s.z);
+                glUniformMatrix4fv(uMVP,1,GL_FALSE,(proj*model).m);
+                glUniformMatrix4fv(uModel,1,GL_FALSE,model.m);
+                glUniform3f(uTint,1,1,1);
+                glUniform1i(uUseTex,1);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D,g_texAtlas);
+                glBindVertexArray(heldCubeVAO);
+                glBindBuffer(GL_ARRAY_BUFFER,heldCubeVBO);
+                glBufferData(GL_ARRAY_BUFFER,heldVerts.size()*sizeof(Vertex),heldVerts.data(),GL_DYNAMIC_DRAW);
+                glDrawElements(GL_TRIANGLES,(GLsizei)cubeIdxCount,GL_UNSIGNED_INT,0);
+                glUniform1i(uUseTex,0);
+            };
             float swing=sinf(player.handSwing*3.14159f)*0.3f;
             float sx=swing, sy=-swing*0.3f;
             drawCamCube({0.38f+sx,-0.38f+sy,-0.55f},{0.16f,0.16f,0.45f},0.95f,0.75f,0.60f);
@@ -1570,8 +2036,8 @@ int main(){
                     }
                 }
             }else if(item>0&&ITEMS[item].blockID>0){
-                const ItemDef& it=ITEMS[item];
-                drawCamCube({0.40f+sx,-0.20f+sy,-0.92f},{0.22f,0.22f,0.22f},it.r,it.g,it.b);
+                // 手持方块使用与世界中相同的逐面纹理，不再是纯色方块
+                drawHeldBlock({0.40f+sx,-0.20f+sy,-0.92f},{0.22f,0.22f,0.22f},(uint8_t)ITEMS[item].blockID);
             }
         }
 
@@ -1580,6 +2046,7 @@ int main(){
         // ========================================================
         glDisable(GL_DEPTH_TEST);
         glUniform1i(uUseTex,0);
+        glUniform1i(uUnlit,1);
         Mat4 hudProj=Mat4::ortho(0,(float)fbW,0,(float)fbH,-1,1);
         auto drawRect=[&](float x,float y,float w,float h,float r,float g,float b){
             Mat4 model=Mat4::trans(x,y,0)*Mat4::scal(w,h,1);
@@ -1589,11 +2056,61 @@ int main(){
             glBindVertexArray(quadVAO);
             glDrawElements(GL_TRIANGLES,(GLsizei)quadIdxCount,GL_UNSIGNED_INT,0);
         };
+        static std::vector<Vertex> iconVerts;
+        static std::vector<uint32_t> iconIdx={0,1,2,0,2,3};
+        auto drawItemIcon=[&](int id,float x,float y,float s){
+            if(id<=0||id>=NUM_ITEMS) return;
+            int tile=itemTile(id);
+            float tx=(float)(tile%ATLAS_TILES), ty=(float)(tile/ATLAS_TILES);
+            float u0=(tx*TILE_PX+0.5f)/ATLAS_PX, u1=(tx*TILE_PX+TILE_PX-0.5f)/ATLAS_PX;
+            float v0=(ty*TILE_PX+0.5f)/ATLAS_PX, v1=(ty*TILE_PX+TILE_PX-0.5f)/ATLAS_PX;
+            iconVerts.clear();
+            iconVerts.push_back({x,y,0, 0,0,1, 1,1,1, u0,v0});
+            iconVerts.push_back({x+s,y,0, 0,0,1, 1,1,1, u1,v0});
+            iconVerts.push_back({x+s,y+s,0, 0,0,1, 1,1,1, u1,v1});
+            iconVerts.push_back({x,y+s,0, 0,0,1, 1,1,1, u0,v1});
+            Mat4 model=Mat4::trans(x,y,0)*Mat4::scal(s,s,1);
+            Mat4 idMat=Mat4::id();
+            glUniformMatrix4fv(uMVP,1,GL_FALSE,(hudProj*model).m);
+            glUniformMatrix4fv(uModel,1,GL_FALSE,idMat.m);
+            glUniform3f(uTint,1,1,1);
+            glUniform1i(uUseTex,1);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D,g_texAtlas);
+            glBindVertexArray(textVAO);
+            glBindBuffer(GL_ARRAY_BUFFER,textVBO);
+            glBufferData(GL_ARRAY_BUFFER,iconVerts.size()*sizeof(Vertex),iconVerts.data(),GL_DYNAMIC_DRAW);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,textEBO);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER,iconIdx.size()*sizeof(uint32_t),iconIdx.data(),GL_DYNAMIC_DRAW);
+            glDrawElements(GL_TRIANGLES,6,GL_UNSIGNED_INT,0);
+            glUniform1i(uUseTex,0);
+        };
+        auto drawSlotBox=[&](float x,float y,float s,bool selected){
+            drawRect(x,y,s,s,0.12f,0.12f,0.12f);
+            float t=std::max(2.0f,s*0.05f);
+            float br=selected?1.0f:0.42f,bg=selected?0.9f:0.42f,bb=selected?0.32f:0.42f;
+            drawRect(x,y,s,t,br,bg,bb); drawRect(x,y+s-t,s,t,br,bg,bb);
+            drawRect(x,y,t,s,br,bg,bb); drawRect(x+s-t,y,t,s,br,bg,bb);
+        };
+        auto drawCount=[&](float x,float y,float s,int cnt){
+            if(cnt<=1) return;
+            char buf[16]; snprintf(buf,sizeof(buf),"%d",cnt);
+            float tpx=std::min(2.0f,s/28.0f);
+            drawText(buf,x+s-6-strlen(buf)*6*tpx,y+4,tpx,1,1,1,hudProj);
+        };
 
         if(!craftingOpen&&!inventoryOpen){
             float cx=fbW*0.5f, cy=fbH*0.5f;
             drawRect(cx-1,cy-10,2,20,1,1,1);
             drawRect(cx-10,cy-1,20,2,1,1,1);
+            if(breaking.active&&breaking.progress>0.0f){
+                float bw=140,bh=10,bx=cx-bw*0.5f,by=cy+28;
+                drawRect(bx-3,by-3,bw+6,bh+6,0,0,0);
+                drawRect(bx,by,bw*std::min(1.0f,breaking.progress),bh,1.0f,0.72f,0.18f);
+                const char* bn=BLOCKS[breaking.block].name;
+                float npx=1.5f;
+                drawText(bn,cx-strlen(bn)*6*npx*0.5f,by+bh+8,npx,1,1,1,hudProj);
+            }
             for(int i=0;i<10;i++){
                 int hp=player.health-i*2;
                 drawRect(30+i*28,30,24,20, hp>0?0.9f:0.25f, hp>0?0.1f:0.05f, hp>0?0.1f:0.05f);
@@ -1624,7 +2141,7 @@ int main(){
                 drawRect(x+slotW-t,sy,t,slotH,br,bg,bb);
                 int id=player.invItem[i], cnt=player.invCount[i];
                 if(id>0&&cnt>0){
-                    drawItemIcon(id,x+8,sy+8,slotW-16,drawRect);
+                    drawItemIcon(id,x+8,sy+8,slotW-16);
                     if(cnt>1){
                         char buf[16];
                         snprintf(buf,sizeof(buf),"%d",cnt);
@@ -1633,135 +2150,117 @@ int main(){
                     }
                 }
             }
+            // 选中的物品始终显示名称；切换快捷栏时再弹出一个较大的名称提示
+            int curId=heldItem();
+            if(curId>0){
+                const char* name=itemName(curId);
+                float tpx=1.7f, textW=strlen(name)*6*tpx;
+                float tx=(fbW-textW)*0.5f, ty=sy+slotH+6;
+                drawRect(tx-8,ty-5,textW+16,7*tpx+10,0,0,0);
+                drawText(name,tx,ty,tpx,1,0.95f,0.8f,hudProj);
+            }
             if(hotbarNameTimer>0&&hotbarNameSlot>=0){
                 int id=player.invItem[hotbarNameSlot];
                 if(id>0&&player.invCount[hotbarNameSlot]>0){
-                    const char* name=ITEMS[id].name;
+                    const char* name=itemName(id);
                     float tpx=2.5f, textW=strlen(name)*6*tpx;
-                    float tx=(fbW-textW)*0.5f, ty=sy+slotH+12;
+                    float tx=(fbW-textW)*0.5f, ty=sy+slotH+36;
                     drawRect(tx-10,ty-6,textW+20,7*tpx+12,0,0,0);
                     drawText(name,tx,ty,tpx,1,1,1,hudProj);
                 }
             }
-            // 快捷合成提示
-            drawRect(30,100,10,10,countItem(I_LOG)>=1?0.3f:0.12f,countItem(I_LOG)>=1?0.9f:0.25f,0.3f);
-            drawRect(30,116,10,10,countItem(I_PLANK)>=2?0.3f:0.12f,countItem(I_PLANK)>=2?0.9f:0.25f,0.3f);
-            drawRect(30,132,10,10,countItem(I_PLANK)>=4?0.3f:0.12f,countItem(I_PLANK)>=4?0.9f:0.25f,0.3f);
         }
 
-        if(inventoryOpen){
+        if(inventoryOpen||craftingOpen){
+            refreshOutput(craftingOpen);
+            UISlots& u=ui;
+            int ti=craftingOpen?1:0;
+            CraftGrid& cg=activeGrid(craftingOpen);
             drawRect(0,0,(float)fbW,(float)fbH,0,0,0);
-            float gridW=INV_COLS*INV_SLOT+(INV_COLS-1)*INV_GAP;
-            float panelW=gridW+2*INV_PAD;
-            float panelH=2*INV_PAD+4*INV_SLOT+2*INV_GAP+INV_EXTRA_GAP;
-            float panelX=(fbW-panelW)*0.5f, panelY=(fbH-panelH)*0.5f;
-            drawRect(panelX,panelY,panelW,panelH,0.25f,0.20f,0.15f);
-            drawText("Inventory",panelX+INV_PAD,panelY+panelH-INV_PAD+4,2.5f,1.0f,0.9f,0.7f,hudProj);
-            drawText("Right-click armor to equip",panelX+INV_PAD,panelY+panelH-INV_PAD+28,1.4f,0.8f,0.8f,0.8f,hudProj);
-            for(int i=0;i<36;i++){
-                float x=slots[i].x,y=slots[i].y,s=slots[i].size;
+            // 功能界面（背包 / 工作台）使用纯黑背景，避免底色过淡
+            drawRect(u.panelX,u.panelY,u.panelW,u.panelH,0,0,0);
+            drawRect(u.panelX,u.panelY,u.panelW,3,0.45f,0.45f,0.45f);
+            drawRect(u.panelX,u.panelY+u.panelH-3,u.panelW,3,0.45f,0.45f,0.45f);
+            drawRect(u.panelX,u.panelY,3,u.panelH,0.45f,0.45f,0.45f);
+            drawRect(u.panelX+u.panelW-3,u.panelY,3,u.panelH,0.45f,0.45f,0.45f);
+
+            const char* title=craftingOpen?"Crafting Table":"Inventory";
+            float titlePx=std::min(2.6f,u.slot/22.0f);
+            float titleW=strlen(title)*6*titlePx;
+            drawText(title,u.panelX+u.panelW-titleW-8*titlePx,u.panelY+u.panelH-11*titlePx-8,titlePx,1,0.95f,0.8f,hudProj);
+
+            // 合成格
+            for(int k=0;k<9;k++){
+                if(!craftingOpen&&!(k==0||k==1||k==3||k==4)) continue;
+                float x=u.craft[k][0], y=u.craft[k][1], s=u.slot;
+                drawSlotBox(x,y,s,false);
+                if(cg.item[k]>0&&cg.count[k]>0){
+                    drawItemIcon(cg.item[k],x+4,y+4,s-8);
+                    drawCount(x,y,s,cg.count[k]);
+                }
+            }
+            // 箭头
+            drawRect(u.arrowX,u.arrowY-u.slot*0.035f,u.arrowW,u.slot*0.07f,0.85f,0.85f,0.85f);
+            drawRect(u.arrowX+u.arrowW-u.slot*0.12f,u.arrowY-u.slot*0.11f,u.slot*0.12f,u.slot*0.08f,0.85f,0.85f,0.85f);
+            drawRect(u.arrowX+u.arrowW-u.slot*0.12f,u.arrowY+u.slot*0.03f,u.slot*0.12f,u.slot*0.08f,0.85f,0.85f,0.85f);
+            // 输出格
+            float ox=u.out[0], oy=u.out[1];
+            drawSlotBox(ox,oy,u.slot,false);
+            if(craftOutItem[ti]>0&&craftOutCount[ti]>0){
+                drawItemIcon(craftOutItem[ti],ox+4,oy+4,u.slot-8);
+                drawCount(ox,oy,u.slot,craftOutCount[ti]);
+            }
+            // 护甲格
+            for(int k=0;k<4;k++){
+                float x=u.armor[k][0], y=u.armor[k][1], s=u.armorSize;
                 drawRect(x,y,s,s,0.12f,0.12f,0.12f);
-                bool sel=(slots[i].index<9&&slots[i].index==player.selected);
-                float br=sel?1.0f:0.4f,bg=sel?0.9f:0.4f,bb=sel?0.3f:0.4f;
-                float t=3;
-                drawRect(x,y,s,t,br,bg,bb); drawRect(x,y+s-t,s,t,br,bg,bb);
-                drawRect(x,y,t,s,br,bg,bb); drawRect(x+s-t,y,t,s,br,bg,bb);
-                int id=player.invItem[slots[i].index], cnt=player.invCount[slots[i].index];
-                if(id>0&&cnt>0){
-                    drawItemIcon(id,x+8,y+8,s-16,drawRect);
-                    if(cnt>1){
-                        char buf[16];
-                        snprintf(buf,sizeof(buf),"%d",cnt);
-                        float tpx=2.0f;
-                        drawText(buf,x+s-6-strlen(buf)*6*tpx,y+4,tpx,1,1,1,hudProj);
-                    }
-                }
+                if(player.armor[k]>0) drawItemIcon(player.armor[k],x+1,y+1,s-2);
             }
-            for(int i=0;i<4;i++){
-                float x=panelX+panelW-INV_PAD-4*26+i*26, y=panelY+INV_PAD;
-                int aid=player.armor[i];
-                drawRect(x,y,22,22,0.12f,0.12f,0.12f);
-                if(aid>0){ const ItemDef& it=ITEMS[aid]; drawRect(x+3,y+3,16,16,it.r,it.g,it.b); }
+            // 玩家物品栏
+            for(int k=0;k<36;k++){
+                float x=u.inv[k][0], y=u.inv[k][1], s=u.slot;
+                drawSlotBox(x,y,s,k<9&&k==player.selected);
+                int id=player.invItem[k], cnt=player.invCount[k];
+                if(id>0&&cnt>0){ drawItemIcon(id,x+4,y+4,s-8); drawCount(x,y,s,cnt); }
             }
-            int hovered=-1;
-            for(int i=0;i<36;i++)
-                if(mouseFbX>=slots[i].x&&mouseFbX<slots[i].x+slots[i].size&&
-                   mouseFbY>=slots[i].y&&mouseFbY<slots[i].y+slots[i].size){ hovered=slots[i].index; break; }
-            if(hovered>=0){
-                int id=player.invItem[hovered];
-                if(id>0&&player.invCount[hovered]>0){
-                    const char* name=ITEMS[id].name;
-                    float tpx=2.0f, tw=strlen(name)*6*tpx, th=7*tpx;
-                    float tx=mouseFbX+15, ty=mouseFbY+15;
-                    if(tx+tw+16>fbW) tx=mouseFbX-tw-25;
-                    if(ty+th+12>fbH) ty=mouseFbY-th-20;
-                    drawRect(tx-6,ty-6,tw+12,th+12,0,0,0);
-                    drawRect(tx-6,ty-6,tw+12,2,0.6f,0.6f,0.6f);
-                    drawRect(tx-6,ty+th+4,tw+12,2,0.6f,0.6f,0.6f);
-                    drawRect(tx-6,ty-6,2,th+12,0.6f,0.6f,0.6f);
-                    drawRect(tx+tw+4,ty-6,2,th+12,0.6f,0.6f,0.6f);
-                    drawText(name,tx,ty,tpx,1,1,1,hudProj);
-                }
+
+            // 悬浮提示
+            int idx=-1;
+            SlotType st=hitUISlot(u,mouseFbX,mouseFbY,craftingOpen,idx);
+            int tip=SLOT_NONE;
+            if(st==SLOT_INV) tip=player.invItem[idx];
+            else if(st==SLOT_CRAFT) tip=cg.item[idx];
+            else if(st==SLOT_OUT) tip=craftOutItem[ti];
+            else if(st==SLOT_ARMOR) tip=player.armor[idx];
+            if(tip>0&&tip<NUM_ITEMS){
+                const char* name=itemName(tip);
+                float tpx=2.0f, tw=strlen(name)*6*tpx, th=7*tpx;
+                float tx=mouseFbX+15, ty=mouseFbY+15;
+                if(tx+tw+16>fbW) tx=mouseFbX-tw-25;
+                if(ty+th+12>fbH) ty=mouseFbY-th-20;
+                drawRect(tx-6,ty-6,tw+12,th+12,0,0,0);
+                drawRect(tx-6,ty-6,tw+12,2,0.6f,0.6f,0.6f);
+                drawRect(tx-6,ty+th+4,tw+12,2,0.6f,0.6f,0.6f);
+                drawRect(tx-6,ty-6,2,th+12,0.6f,0.6f,0.6f);
+                drawRect(tx+tw+4,ty-6,2,th+12,0.6f,0.6f,0.6f);
+                drawText(name,tx,ty,tpx,1,1,1,hudProj);
             }
             if(cursorItem>0&&cursorCount>0){
-                drawItemIcon(cursorItem,mouseFbX-20,mouseFbY-20,40,drawRect);
+                drawItemIcon(cursorItem,mouseFbX-u.slot*0.35f,mouseFbY-u.slot*0.35f,u.slot*0.7f);
                 if(cursorCount>1){
                     char buf[16]; snprintf(buf,sizeof(buf),"%d",cursorCount);
-                    drawText(buf,mouseFbX+8,mouseFbY-8-14,2.0f,1,1,1,hudProj);
+                    drawText(buf,mouseFbX+8,mouseFbY-u.slot*0.25f,2.0f,1,1,1,hudProj);
                 }
+                const char* name=itemName(cursorItem);
+                float tpx=1.5f, tw=strlen(name)*6*tpx;
+                float nx=std::min(mouseFbX+u.slot*0.4f,(float)fbW-tw-8);
+                drawRect(nx-4,mouseFbY+u.slot*0.32f,tw+8,7*tpx+8,0,0,0);
+                drawText(name,nx,mouseFbY+u.slot*0.32f+4,tpx,1,1,1,hudProj);
             }
-            const char* hint="E / ESC to close";
+            const char* hint=craftingOpen?"Shift-click quick move / craft - ESC close":"Shift-click quick move - E / ESC close";
             drawText(hint,(fbW-strlen(hint)*12)*0.5f,30,2.0f,0.8f,0.8f,0.8f,hudProj);
-        }
-
-        if(craftingOpen){
-            drawRect(0,0,(float)fbW,(float)fbH,0.12f,0.08f,0.05f);
-            int pages=(int)((recipes.size()+5)/6);
-            char title[64];
-            snprintf(title,sizeof(title),"Crafting Page %d/%d",craftPage+1,pages);
-            float tpxT=2.6f, tw=strlen(title)*6*tpxT;
-            drawText(title,(fbW-tw)*0.5f,fbH-70,tpxT,1,0.95f,0.8f,hudProj);
-
-            float cardW=200,cardH=190,gapX=26,gapY=24;
-            float totalW=3*cardW+2*gapX, totalH=2*cardH+gapY;
-            float startX=(fbW-totalW)*0.5f, startY=(fbH-totalH)*0.5f-10;
-            for(int i=0;i<6;i++){
-                int ri=craftPage*6+i;
-                float x=startX+(i%3)*(cardW+gapX);
-                float y=startY+(i/3)*(cardH+gapY);
-                bool has=ri<(int)recipes.size();
-                bool can=has&&canCraft(recipes[ri]);
-                float bg=can?0.28f:(has?0.14f:0.08f);
-                drawRect(x,y,cardW,cardH,bg,bg*0.85f,bg*0.7f);
-                float t=4;
-                float br=can?1.0f:0.4f, bc=can?0.9f:0.3f;
-                drawRect(x,y,cardW,t,br,bc,0.2f);
-                drawRect(x,y+cardH-t,cardW,t,br,bc,0.2f);
-                drawRect(x,y,t,cardH,br,bc,0.2f);
-                drawRect(x+cardW-t,y,t,cardH,br,bc,0.2f);
-                char keyBuf[8];
-                snprintf(keyBuf,sizeof(keyBuf),"%d",i+1);
-                drawText(keyBuf,x+10,y+cardH-34,2.0f,1,0.9f,0.3f,hudProj);
-                if(!has) continue;
-                Recipe& r=recipes[ri];
-                drawItemIcon(r.result,x+cardW*0.5f-34,y+28,68,drawRect);
-                float npx=1.35f;
-                drawText(ITEMS[r.result].name,x+(cardW-strlen(ITEMS[r.result].name)*6*npx)*0.5f,y+cardH-62,npx,1,1,1,hudProj);
-                char need[80];
-                need[0]=0;
-                for(size_t k=0;k<r.need.size();k++){
-                    char part[40];
-                    snprintf(part,sizeof(part),"%d %s%s",r.need[k].second,ITEMS[r.need[k].first].name,k+1<r.need.size()?", ":"");
-                    strcat(need,part);
-                }
-                float n2=1.0f;
-                if(strlen(need)*6*n2>cardW-16) n2=0.85f;
-                drawText(need,x+8,y+cardH-86,n2,can?0.75f:0.55f,can?0.85f:0.55f,0.55f,hudProj);
-            }
-            const char* hint="1-6 craft   Z/X page   ESC close";
-            drawText(hint,(fbW-strlen(hint)*12)*0.5f,40,2.0f,0.9f,0.9f,0.9f,hudProj);
-            const char* hint2="Right-click armor in inventory to equip";
-            drawText(hint2,(fbW-strlen(hint2)*12)*0.5f,16,2.0f,0.7f,0.7f,0.7f,hudProj);
+            const char* hint2="Left: take/place  Right: split one  Shift: quick move";
+            drawText(hint2,(fbW-strlen(hint2)*12)*0.5f,12,2.0f,0.65f,0.65f,0.65f,hudProj);
         }
 
         if(player.dead){
@@ -1791,7 +2290,7 @@ int main(){
             int animals=0,zombies=0;
             for(auto& e:entities){ if(e.kind==E_ZOMBIE) zombies++; else animals++; }
             snprintf(title,sizeof(title),
-                     "VoxelCraft | HP:%d Food:%d Animals:%d Zombies:%d Chunks:%zu | E=Inv C/V/T=Craft F=Eat | FPS:%.0f",
+                     "VoxelCraft | HP:%d Food:%d Animals:%d Zombies:%d Chunks:%zu | Hold LMB=mine E=Inv F=Eat | FPS:%.0f",
                      player.health,player.hunger,animals,zombies,chunks.size(),fpsCount/fpsTimer);
             glfwSetWindowTitle(win,title);
             fpsTimer=0; fpsCount=0;
